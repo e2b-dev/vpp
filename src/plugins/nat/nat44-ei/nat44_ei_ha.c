@@ -265,7 +265,8 @@ nat44_ei_ha_sdel (ip4_address_t *out_addr, u16 out_port,
 static_always_inline void
 nat44_ei_ha_sref (ip4_address_t *out_addr, u16 out_port,
 		  ip4_address_t *eh_addr, u16 eh_port, u8 proto, u32 fib_index,
-		  u32 total_pkts, u64 total_bytes, u32 thread_index)
+		  u32 total_pkts, u64 total_bytes, f64 now,
+		  u32 thread_index)
 {
   nat44_ei_main_t *nm = &nat44_ei_main;
   clib_bihash_kv_8_8_t kv, value;
@@ -281,6 +282,8 @@ nat44_ei_ha_sref (ip4_address_t *out_addr, u16 out_port,
   s = pool_elt_at_index (tnm->sessions, nat_value_get_session_index (&value));
   s->total_pkts = total_pkts;
   s->total_bytes = total_bytes;
+  s->last_heard = now;
+  nat44_ei_session_update_lru (nm, s, thread_index);
 }
 
 static void
@@ -308,7 +311,7 @@ nat_ha_resync_fin (void)
 
 /* cache HA NAT data waiting for ACK */
 static int
-nat_ha_resend_queue_add (vlib_main_t *vm, u32 seq, u8 *data, u8 data_len,
+nat_ha_resend_queue_add (vlib_main_t *vm, u32 seq, u8 *data, u16 data_len,
 			 u8 is_resync, u32 vlib_thread_index)
 {
   nat_ha_main_t *ha = &nat_ha_main;
@@ -363,7 +366,7 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
   nat44_ei_main_t *nm = &nat44_ei_main;
   nat_ha_main_t *ha = &nat_ha_main;
   nat_ha_per_thread_data_t *td = &ha->per_thread_data[thread_index];
-  u32 i, *del, *to_delete = 0;
+  u32 i, *to_delete = 0;
   vlib_buffer_t *b = 0;
   vlib_frame_t *f;
   u32 bi, *to_next;
@@ -402,7 +405,7 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
     if (vlib_buffer_alloc (vm, &bi, 1) != 1)
       {
 	nat_elog_warn (nm, "HA NAT state sync can't allocate buffer");
-	return;
+	break;
       }
     b = vlib_get_buffer (vm, bi);
     b->current_length = vec_len (td->resend_queue[i].data);
@@ -421,11 +424,12 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
     td->resend_queue[i].retry_timer = now + 2.0;
   }
 
-  vec_foreach (del, to_delete)
-  {
-    vec_free (td->resend_queue[*del].data);
-    vec_del1 (td->resend_queue, *del);
-  }
+  while (vec_len (to_delete))
+    {
+      u32 index = vec_pop (to_delete);
+      vec_free (td->resend_queue[index].data);
+      vec_del1 (td->resend_queue, index);
+    }
   vec_free (to_delete);
 }
 
@@ -613,7 +617,7 @@ nat_ha_recv_refresh (nat_ha_event_t * event, f64 now, u32 thread_index)
   total_bytes = clib_net_to_host_u64 (event->total_bytes);
 
   nat44_ei_ha_sref (&out_addr, event->out_port, &eh_addr, event->eh_port,
-		    event->protocol, fib_index, total_pkts, total_bytes,
+		    event->protocol, fib_index, total_pkts, total_bytes, now,
 		    thread_index);
 }
 
