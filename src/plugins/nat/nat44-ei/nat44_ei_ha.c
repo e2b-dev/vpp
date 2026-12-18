@@ -4,6 +4,7 @@
  */
 
 //#include <vnet/fib/fib_source.h>
+#include <vnet/api_errno.h>
 #include <vnet/fib/fib_table.h>
 #include <vnet/udp/udp_local.h>
 #include <vppinfra/atomics.h>
@@ -31,6 +32,8 @@ _(MISSED_COUNT, "missed-count", 9)
 
 /* NAT HA protocol version */
 #define NAT_HA_VERSION 0x01
+#define NAT_HA_ORDERED_VERSION 0x02
+#define NAT_HA_ORDERED_MAX_PENDING 4096
 
 /* NAT HA protocol flags */
 #define NAT_HA_FLAG_ACK 0x01
@@ -41,6 +44,9 @@ typedef enum
   NAT_HA_ADD = 1,
   NAT_HA_DEL,
   NAT_HA_REFRESH,
+  NAT_HA_SNAPSHOT_END,
+  NAT_HA_HEARTBEAT,
+  NAT_HA_SNAPSHOT_ADD,
 } nat_ha_event_type_t;
 
 /* NAT HA protocol header */
@@ -57,6 +63,13 @@ typedef struct
   /* thread index where events originated */
   u32 thread_index;
 } __attribute__ ((packed)) nat_ha_message_header_t;
+
+/* v2 retains the legacy worker index layout and carries a separate epoch. */
+typedef struct
+{
+  nat_ha_message_header_t header;
+  u32 epoch;
+} __attribute__ ((packed)) nat_ha_ordered_header_t;
 
 /* NAT HA protocol event data */
 typedef struct
@@ -135,6 +148,17 @@ typedef struct nat_ha_main_s
   vlib_simple_counter_main_t counters[NAT_HA_N_COUNTERS];
   /* sequence number counter */
   u32 sequence_number;
+  /* Ordered streams are confined to main-thread, single-FIB mode. */
+  u32 tx_epoch;
+  u32 next_tx_epoch;
+  u32 rx_epoch;
+  u32 rx_next;
+  ip4_address_t rx_peer;
+  u16 rx_peer_port;
+  u8 rx_ready;
+  u8 rx_failed;
+  u8 tx_failed;
+  f64 rx_last_apply;
   /* 1 if resync in progress */
   u8 in_resync;
   /* number of remaing ACK for resync */
@@ -160,20 +184,23 @@ typedef struct nat_ha_main_s
 
 nat_ha_main_t nat_ha_main;
 
-static_always_inline void
+static_always_inline int
 nat44_ei_ha_sadd (ip4_address_t *in_addr, u16 in_port, ip4_address_t *out_addr,
 		  u16 out_port, ip4_address_t *eh_addr, u16 eh_port,
 		  ip4_address_t *ehn_addr, u16 ehn_port, u8 proto,
-		  u32 fib_index, u16 flags, u32 thread_index)
+		  u32 fib_index, u16 flags, u32 thread_index, u8 ordered,
+		  f64 age)
 {
   nat44_ei_main_t *nm = &nat44_ei_main;
   nat44_ei_main_per_thread_data_t *tnm = &nm->per_thread_data[thread_index];
   nat44_ei_user_t *u;
   nat44_ei_session_t *s;
-  clib_bihash_kv_8_8_t kv;
+  clib_bihash_kv_8_8_t kv, value;
   vlib_main_t *vm = vlib_get_main ();
   f64 now = vlib_time_now (vm);
   nat44_ei_outside_fib_t *outside_fib;
+  u32 outside_fib_index = nm->outside_fib_index;
+  u8 dynamic_mapping = !(flags & NAT44_EI_SESSION_FLAG_STATIC_MAPPING);
   fib_node_index_t fei = FIB_NODE_INDEX_INVALID;
   fib_prefix_t pfx = {
     .fp_proto = FIB_PROTOCOL_IP4,
@@ -183,36 +210,12 @@ nat44_ei_ha_sadd (ip4_address_t *in_addr, u16 in_port, ip4_address_t *out_addr,
 		},
   };
 
-  if (!(flags & NAT44_EI_SESSION_FLAG_STATIC_MAPPING))
-    {
-      if (nat44_ei_set_outside_address_and_port (nm->addresses, thread_index,
-						 *out_addr, out_port, proto))
-	return;
-    }
-
-  u = nat44_ei_user_get_or_create (nm, in_addr, fib_index, thread_index);
-  if (!u)
-    return;
-
-  s = nat44_ei_session_alloc_or_recycle (nm, u, thread_index, now);
-  if (!s)
-    return;
-
-  s->out2in.addr.as_u32 = out_addr->as_u32;
-  s->out2in.port = out_port;
-  s->nat_proto = proto;
-  s->last_heard = now;
-  s->flags = flags;
-  s->ext_host_addr.as_u32 = eh_addr->as_u32;
-  s->ext_host_port = eh_port;
-  nat44_ei_user_session_increment (nm, u, nat44_ei_is_session_static (s));
   switch (vec_len (nm->outside_fibs))
     {
     case 0:
-      s->out2in.fib_index = nm->outside_fib_index;
       break;
     case 1:
-      s->out2in.fib_index = nm->outside_fibs[0].fib_index;
+      outside_fib_index = nm->outside_fibs[0].fib_index;
       break;
     default:
       vec_foreach (outside_fib, nm->outside_fibs)
@@ -222,23 +225,73 @@ nat44_ei_ha_sadd (ip4_address_t *in_addr, u16 in_port, ip4_address_t *out_addr,
 	    {
 	      if (fib_entry_get_resolving_interface (fei) != ~0)
 		{
-		  s->out2in.fib_index = outside_fib->fib_index;
+		  outside_fib_index = outside_fib->fib_index;
 		  break;
 		}
 	    }
 	}
       break;
     }
-  init_nat_o2i_kv (&kv, s, thread_index, s - tnm->sessions);
-  if (clib_bihash_add_del_8_8 (&nm->out2in, &kv, 1))
-    nat_elog_warn (nm, "out2in key add failed");
+  if (ordered)
+    {
+      init_nat_k (&kv, *in_addr, in_port, fib_index, proto);
+      if (!clib_bihash_search_8_8 (&nm->in2out, &kv, &value))
+        return -1;
+      init_nat_k (&kv, *out_addr, out_port, outside_fib_index, proto);
+      if (!clib_bihash_search_8_8 (&nm->out2in, &kv, &value) ||
+          nat44_ei_maximum_sessions_exceeded (nm, thread_index))
+        return -1;
+    }
 
-  s->in2out.addr.as_u32 = in_addr->as_u32;
+  if (dynamic_mapping && nat44_ei_set_outside_address_and_port (
+                           nm->addresses, thread_index, *out_addr, out_port, proto))
+    return -1;
+
+  u = nat44_ei_user_get_or_create (nm, in_addr, fib_index, thread_index);
+  if (!u)
+    goto free_port;
+  if (ordered && u->nsessions + u->nstaticsessions >=
+                   nm->max_translations_per_user)
+    goto free_port;
+
+  s = nat44_ei_session_alloc_or_recycle (nm, u, thread_index, now);
+  if (!s)
+    goto free_port;
+
+  s->out2in.addr = *out_addr;
+  s->out2in.port = out_port;
+  s->out2in.fib_index = outside_fib_index;
+  s->nat_proto = proto;
+  s->last_heard = now - age;
+  s->flags = flags;
+  s->ext_host_addr = *eh_addr;
+  s->ext_host_port = eh_port;
+  s->ext_host_nat_addr = *ehn_addr;
+  s->ext_host_nat_port = ehn_port;
+  nat44_ei_user_session_increment (nm, u, !dynamic_mapping);
+
+  s->in2out.addr = *in_addr;
   s->in2out.port = in_port;
   s->in2out.fib_index = fib_index;
+  init_nat_o2i_kv (&kv, s, thread_index, s - tnm->sessions);
+  if (clib_bihash_add_del_8_8 (&nm->out2in, &kv, 1))
+    goto delete_session;
   init_nat_i2o_kv (&kv, s, thread_index, s - tnm->sessions);
   if (clib_bihash_add_del_8_8 (&nm->in2out, &kv, 1))
-    nat_elog_warn (nm, "in2out key add failed");
+    {
+      init_nat_o2i_k (&kv, s);
+      clib_bihash_add_del_8_8 (&nm->out2in, &kv, 0);
+      goto delete_session;
+    }
+  return 0;
+
+delete_session:
+  nat44_ei_delete_session (nm, s, thread_index);
+free_port:
+  if (dynamic_mapping)
+    nat44_ei_free_outside_address_and_port (nm->addresses, thread_index,
+                                          out_addr, out_port, proto);
+  return -1;
 }
 
 static_always_inline void
@@ -265,7 +318,8 @@ nat44_ei_ha_sdel (ip4_address_t *out_addr, u16 out_port,
 static_always_inline void
 nat44_ei_ha_sref (ip4_address_t *out_addr, u16 out_port,
 		  ip4_address_t *eh_addr, u16 eh_port, u8 proto, u32 fib_index,
-		  u32 total_pkts, u64 total_bytes, u32 thread_index)
+		  u32 total_pkts, u64 total_bytes, f64 now,
+		  u32 thread_index)
 {
   nat44_ei_main_t *nm = &nat44_ei_main;
   clib_bihash_kv_8_8_t kv, value;
@@ -281,6 +335,8 @@ nat44_ei_ha_sref (ip4_address_t *out_addr, u16 out_port,
   s = pool_elt_at_index (tnm->sessions, nat_value_get_session_index (&value));
   s->total_pkts = total_pkts;
   s->total_bytes = total_bytes;
+  s->last_heard = now;
+  nat44_ei_session_update_lru (nm, s, thread_index);
 }
 
 static void
@@ -290,10 +346,12 @@ nat_ha_resync_fin (void)
   nat_ha_main_t *ha = &nat_ha_main;
 
   /* if no more resync ACK remainig we are done */
-  if (ha->resync_ack_count)
+  if (!ha->in_resync || ha->resync_ack_count)
     return;
 
   ha->in_resync = 0;
+  if (ha->tx_failed && !ha->resync_ack_missed)
+    ha->resync_ack_missed = 1;
   if (ha->resync_ack_missed)
     {
       nat_elog_info (nm, "resync completed with result FAILED");
@@ -308,7 +366,7 @@ nat_ha_resync_fin (void)
 
 /* cache HA NAT data waiting for ACK */
 static int
-nat_ha_resend_queue_add (vlib_main_t *vm, u32 seq, u8 *data, u8 data_len,
+nat_ha_resend_queue_add (vlib_main_t *vm, u32 seq, u8 *data, u16 data_len,
 			 u8 is_resync, u32 vlib_thread_index)
 {
   nat_ha_main_t *ha = &nat_ha_main;
@@ -363,7 +421,7 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
   nat44_ei_main_t *nm = &nat44_ei_main;
   nat_ha_main_t *ha = &nat_ha_main;
   nat_ha_per_thread_data_t *td = &ha->per_thread_data[thread_index];
-  u32 i, *del, *to_delete = 0;
+  u32 i, *to_delete = 0;
   vlib_buffer_t *b = 0;
   vlib_frame_t *f;
   u32 bi, *to_next;
@@ -378,6 +436,8 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
     /* maximum retry reached delete cached data */
     if (td->resend_queue[i].retry_count >= NAT_HA_RETRIES)
       {
+        if (ha->tx_epoch)
+          ha->tx_failed = 1;
 	nat_elog_notice_X1 (nm, "seq %d missed", "i4",
 			    clib_net_to_host_u32 (td->resend_queue[i].seq));
 	if (td->resend_queue[i].is_resync)
@@ -402,7 +462,7 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
     if (vlib_buffer_alloc (vm, &bi, 1) != 1)
       {
 	nat_elog_warn (nm, "HA NAT state sync can't allocate buffer");
-	return;
+	break;
       }
     b = vlib_get_buffer (vm, bi);
     b->current_length = vec_len (td->resend_queue[i].data);
@@ -421,11 +481,12 @@ nat_ha_resend_scan (vlib_main_t *vm, u32 thread_index)
     td->resend_queue[i].retry_timer = now + 2.0;
   }
 
-  vec_foreach (del, to_delete)
-  {
-    vec_free (td->resend_queue[*del].data);
-    vec_del1 (td->resend_queue, *del);
-  }
+  while (vec_len (to_delete))
+    {
+      u32 index = vec_pop (to_delete);
+      vec_free (td->resend_queue[index].data);
+      vec_del1 (td->resend_queue, index);
+    }
   vec_free (to_delete);
 }
 
@@ -554,8 +615,8 @@ nat_ha_get_failover (ip4_address_t * addr, u16 * port,
   *session_refresh_interval = ha->session_refresh_interval;
 }
 
-static_always_inline void
-nat_ha_recv_add (nat_ha_event_t * event, f64 now, u32 thread_index)
+static_always_inline int
+nat_ha_recv_add (nat_ha_event_t *event, u32 thread_index, u8 ordered)
 {
   nat_ha_main_t *ha = &nat_ha_main;
   ip4_address_t in_addr, out_addr, eh_addr, ehn_addr;
@@ -572,9 +633,12 @@ nat_ha_recv_add (nat_ha_event_t * event, f64 now, u32 thread_index)
   fib_index = clib_net_to_host_u32 (event->fib_index);
   flags = clib_net_to_host_u16 (event->flags);
 
-  nat44_ei_ha_sadd (&in_addr, event->in_port, &out_addr, event->out_port,
-		    &eh_addr, event->eh_port, &ehn_addr, event->ehn_port,
-		    event->protocol, fib_index, flags, thread_index);
+  f64 age = event->event_type == NAT_HA_SNAPSHOT_ADD ?
+              clib_net_to_host_u32 (event->total_pkts) / 1000.0 : 0;
+  return nat44_ei_ha_sadd (&in_addr, event->in_port, &out_addr, event->out_port,
+                         &eh_addr, event->eh_port, &ehn_addr, event->ehn_port,
+                         event->protocol, fib_index, flags, thread_index,
+                         ordered, age);
 }
 
 static_always_inline void
@@ -613,7 +677,7 @@ nat_ha_recv_refresh (nat_ha_event_t * event, f64 now, u32 thread_index)
   total_bytes = clib_net_to_host_u64 (event->total_bytes);
 
   nat44_ei_ha_sref (&out_addr, event->out_port, &eh_addr, event->eh_port,
-		    event->protocol, fib_index, total_pkts, total_bytes,
+		    event->protocol, fib_index, total_pkts, total_bytes, now,
 		    thread_index);
 }
 
@@ -625,7 +689,7 @@ nat_ha_event_process (nat_ha_event_t * event, f64 now, u32 thread_index)
   switch (event->event_type)
     {
     case NAT_HA_ADD:
-      nat_ha_recv_add (event, now, thread_index);
+      nat_ha_recv_add (event, thread_index, 0);
       break;
     case NAT_HA_DEL:
       nat_ha_recv_del (event, thread_index);
@@ -650,7 +714,8 @@ nat_ha_header_create (vlib_buffer_t * b, u32 * offset, u32 thread_index)
   u32 sequence_number;
 
   b->current_data = 0;
-  b->current_length = sizeof (*ip) + sizeof (*udp) + sizeof (*h);
+  b->current_length = sizeof (*ip) + sizeof (*udp) +
+                      (ha->tx_epoch ? sizeof (nat_ha_ordered_header_t) : sizeof (*h));
   b->flags |= VLIB_BUFFER_TOTAL_LENGTH_VALID;
   b->flags |= VNET_BUFFER_F_LOCALLY_ORIGINATED;
   vnet_buffer (b)->sw_if_index[VLIB_RX] = 0;
@@ -673,16 +738,16 @@ nat_ha_header_create (vlib_buffer_t * b, u32 * offset, u32 thread_index)
   udp->checksum = 0;
 
   /* NAT HA protocol header */
-  h->version = NAT_HA_VERSION;
+  h->version = ha->tx_epoch ? NAT_HA_ORDERED_VERSION : NAT_HA_VERSION;
   h->flags = 0;
   h->count = 0;
   h->thread_index = clib_host_to_net_u32 (thread_index);
+  if (ha->tx_epoch)
+    ((nat_ha_ordered_header_t *) h)->epoch = clib_host_to_net_u32 (ha->tx_epoch);
   sequence_number = clib_atomic_fetch_add (&ha->sequence_number, 1);
   h->sequence_number = clib_host_to_net_u32 (sequence_number);
 
-  *offset =
-    sizeof (ip4_header_t) + sizeof (udp_header_t) +
-    sizeof (nat_ha_message_header_t);
+  *offset = b->current_length;
 }
 
 static inline void
@@ -728,6 +793,15 @@ nat_ha_event_add (nat_ha_event_t *event, u8 do_flush, u32 session_thread_index,
 
   b = td->state_sync_buffer;
 
+  if (PREDICT_FALSE (ha->tx_epoch &&
+                     (ha->tx_failed || (!b && !do_flush &&
+                      (vec_len (td->resend_queue) >= NAT_HA_ORDERED_MAX_PENDING ||
+                       ha->sequence_number == ~0u)))))
+    {
+      ha->tx_failed = 1;
+      return;
+    }
+
   if (PREDICT_FALSE (b == 0))
     {
       if (do_flush)
@@ -736,6 +810,8 @@ nat_ha_event_add (nat_ha_event_t *event, u8 do_flush, u32 session_thread_index,
       if (vlib_buffer_alloc (vm, &bi, 1) != 1)
 	{
 	  nat_elog_warn (nm, "HA NAT state sync can't allocate buffer");
+          if (ha->tx_epoch)
+            ha->tx_failed = 1;
 	  return;
 	}
 
@@ -801,7 +877,6 @@ nat_ha_event_add (nat_ha_event_t *event, u8 do_flush, u32 session_thread_index,
       if (is_resync)
 	{
 	  clib_atomic_fetch_add (&ha->resync_ack_count, 1);
-	  nat_ha_resync_fin ();
 	}
     }
 
@@ -911,7 +986,14 @@ nat_ha_worker_fn (vlib_main_t * vm, vlib_node_runtime_t * rt,
   if (plugin_enabled () == 0)
     return 0;
 
-  /* flush HA NAT data under construction */
+  /* Send a liveness record even when no session produced a delta. */
+  nat_ha_main_t *ha = &nat_ha_main;
+  if (ha->tx_epoch && ha->dst_port && !ha->tx_failed &&
+      !ha->per_thread_data[thread_index].state_sync_buffer)
+    {
+      nat_ha_event_t heartbeat = { .event_type = NAT_HA_HEARTBEAT };
+      nat_ha_event_add (&heartbeat, 0, thread_index, 0);
+    }
   nat_ha_event_add (0, 1, thread_index, 0);
   /* scan if we need to resend some non-ACKed data */
   nat_ha_resend_scan (vm, thread_index);
@@ -1018,6 +1100,70 @@ static char *nat_ha_error_strings[] = {
 #undef _
 };
 
+/* Only apply the next ordinal. A duplicate is acknowledged, but not applied. */
+static int
+nat_ha_ordered_apply (nat_ha_message_header_t *header, u16 count, f64 now)
+{
+  nat_ha_main_t *ha = &nat_ha_main;
+  u32 sequence = clib_net_to_host_u32 (header->sequence_number);
+  nat_ha_event_t *event = (nat_ha_event_t *) ((nat_ha_ordered_header_t *) header + 1);
+
+  if (ha->rx_failed || !count || sequence > ha->rx_next)
+    return -1;
+  if (sequence < ha->rx_next)
+    return 0;
+
+  while (count--)
+    {
+      if (event->event_type == NAT_HA_SNAPSHOT_ADD ||
+          event->event_type == NAT_HA_ADD || event->event_type == NAT_HA_DEL ||
+          event->event_type == NAT_HA_REFRESH)
+        {
+          if (event->fib_index ||
+              (event->protocol != NAT_PROTOCOL_TCP &&
+               event->protocol != NAT_PROTOCOL_UDP &&
+               event->protocol != NAT_PROTOCOL_ICMP))
+            goto failed;
+        }
+      switch (event->event_type)
+        {
+        case NAT_HA_SNAPSHOT_ADD:
+          if (ha->rx_ready || nat_ha_recv_add (event, 0, 1))
+            goto failed;
+          break;
+        case NAT_HA_SNAPSHOT_END:
+          if (ha->rx_ready)
+            goto failed;
+          ha->rx_ready = 1;
+          break;
+        case NAT_HA_ADD:
+          if (!ha->rx_ready || nat_ha_recv_add (event, 0, 1))
+            goto failed;
+          break;
+        case NAT_HA_DEL:
+        case NAT_HA_REFRESH:
+        case NAT_HA_HEARTBEAT:
+          if (!ha->rx_ready)
+            goto failed;
+          if (event->event_type != NAT_HA_HEARTBEAT)
+            nat_ha_event_process (event, now, 0);
+          break;
+        default:
+          goto failed;
+        }
+      event++;
+    }
+  ha->rx_next++;
+  ha->rx_last_apply = now;
+  return 0;
+
+failed:
+  /* A partially applied frame is never promoted or acknowledged. */
+  ha->rx_ready = 0;
+  ha->rx_failed = 1;
+  return -1;
+}
+
 /* process received HA NAT protocol messages */
 static uword
 nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
@@ -1047,7 +1193,8 @@ nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	  vlib_buffer_t *b0;
 	  nat_ha_message_header_t *h0;
 	  nat_ha_event_t *e0;
-	  u16 event_count0, src_port0, dst_port0, old_len0;
+	  u16 event_count0, src_port0, dst_port0, old_len0, payload_len0;
+          u16 header_len0 = sizeof (*h0);
 	  ip4_header_t *ip0;
 	  udp_header_t *udp0;
 	  ip_csum_t sum0;
@@ -1061,6 +1208,7 @@ nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
 	  b0 = vlib_get_buffer (vm, bi0);
 	  h0 = vlib_buffer_get_current (b0);
+          payload_len0 = b0->current_length;
 	  vlib_buffer_advance (b0, -sizeof (*udp0));
 	  udp0 = vlib_buffer_get_current (b0);
 	  vlib_buffer_advance (b0, -sizeof (*ip0));
@@ -1068,13 +1216,45 @@ nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 
 	  next0 = NAT_HA_NEXT_DROP;
 
-	  if (h0->version != NAT_HA_VERSION)
-	    {
-	      b0->error = node->errors[NAT_HA_ERROR_BAD_VERSION];
-	      goto done0;
-	    }
+          if (payload_len0 < sizeof (*h0))
+            goto done0;
+          u16 udp_length = clib_net_to_host_u16 (udp0->length);
+          if (udp_length < sizeof (*udp0) + sizeof (*h0) ||
+              udp_length - sizeof (*udp0) > payload_len0)
+            goto done0;
+          payload_len0 = udp_length - sizeof (*udp0);
+          event_count0 = clib_net_to_host_u16 (h0->count);
+          if (sizeof (*h0) + event_count0 * sizeof (*e0) > payload_len0)
+            goto done0;
 
-	  event_count0 = clib_net_to_host_u16 (h0->count);
+          if (h0->version == NAT_HA_ORDERED_VERSION)
+            {
+              header_len0 = sizeof (nat_ha_ordered_header_t);
+              if (thread_index || h0->thread_index ||
+                  header_len0 + event_count0 * sizeof (*e0) != payload_len0)
+                goto done0;
+              u32 epoch = clib_net_to_host_u32 (((nat_ha_ordered_header_t *) h0)->epoch);
+              if (h0->flags == NAT_HA_FLAG_ACK)
+                {
+                  if (!event_count0 && ha->tx_epoch && epoch == ha->tx_epoch &&
+                      ip0->src_address.data_u32 == ha->dst_ip_address.as_u32 &&
+                      udp0->src_port == clib_host_to_net_u16 (ha->dst_port))
+                    nat_ha_ack_recv (h0->sequence_number, thread_index);
+                  goto done0;
+                }
+              if (h0->flags || !ha->rx_epoch || epoch != ha->rx_epoch ||
+                  ip0->src_address.data_u32 != ha->rx_peer.as_u32 ||
+                  udp0->src_port != clib_host_to_net_u16 (ha->rx_peer_port) ||
+                  nat_ha_ordered_apply (h0, event_count0, now))
+                goto done0;
+              goto ack0;
+            }
+          if (h0->version != NAT_HA_VERSION || ha->rx_epoch || ha->tx_epoch)
+            {
+              b0->error = node->errors[NAT_HA_ERROR_BAD_VERSION];
+              goto done0;
+            }
+
 	  /* ACK for previously send data */
 	  if (!event_count0 && (h0->flags & NAT_HA_FLAG_ACK))
 	    {
@@ -1093,11 +1273,12 @@ nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      e0 = (nat_ha_event_t *) ((u8 *) e0 + sizeof (nat_ha_event_t));
 	    }
 
+        ack0:
 	  next0 = NAT_HA_NEXT_IP4_LOOKUP;
 	  pkts_processed++;
 
 	  /* reply with ACK */
-	  b0->current_length = sizeof (*ip0) + sizeof (*udp0) + sizeof (*h0);
+	  b0->current_length = sizeof (*ip0) + sizeof (*udp0) + header_len0;
 
 	  src_addr0 = ip0->src_address.data_u32;
 	  dst_addr0 = ip0->dst_address.data_u32;
@@ -1136,7 +1317,8 @@ nat_ha_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
 	      nat_ha_trace_t *t = vlib_add_trace (vm, node, b0, sizeof (*t));
 	      ip4_header_t *ip =
 		(void *) (b0->data + vnet_buffer (b0)->l3_hdr_offset);
-	      t->event_count = clib_net_to_host_u16 (h0->count);
+	      t->event_count = payload_len0 >= sizeof (*h0) ?
+                clib_net_to_host_u16 (h0->count) : 0;
 	      t->addr.as_u32 = ip->src_address.data_u32;
 	    }
 
@@ -1265,12 +1447,140 @@ nat_ha_handoff_node_fn (vlib_main_t * vm, vlib_node_runtime_t * node,
   return frame->n_vectors;
 }
 
+static u8
+nat_ha_single_fib (nat44_ei_main_t *nm)
+{
+  return vlib_get_n_threads () == 1 && nm->enabled && nm->pat &&
+         nm->inside_fib_index == 0 && nm->outside_fib_index == 0 &&
+         (vec_len (nm->outside_fibs) == 0 ||
+          (vec_len (nm->outside_fibs) == 1 && nm->outside_fibs[0].fib_index == 0));
+}
+
 int
 nat_ha_resync (u32 client_index, u32 pid,
-	       nat_ha_resync_event_cb_t event_callback)
+               nat_ha_resync_event_cb_t event_callback)
 {
-  return 0;
+  nat44_ei_main_t *nm = &nat44_ei_main;
+  nat_ha_main_t *ha = &nat_ha_main;
+  nat_ha_per_thread_data_t *td = &ha->per_thread_data[0];
+  nat44_ei_session_t *session;
+  nat_ha_resend_entry_t *entry;
+  f64 now = vlib_time_now (vlib_get_main ());
+
+  if (!nat_ha_single_fib (nm) || !ha->src_port || !ha->dst_port ||
+      !ha->next_tx_epoch || ha->next_tx_epoch <= ha->tx_epoch || ha->in_resync)
+    return VNET_API_ERROR_INVALID_VALUE;
+
+  /* No worker can mutate the pool while the main thread sends this cut. */
+  pool_foreach (session, nm->per_thread_data[0].sessions)
+    {
+      if (session->last_heard + nat_session_get_timeout (&nm->timeouts,
+             session->nat_proto, session->state) <= now)
+        continue;
+      if (session->nat_proto == NAT_PROTOCOL_OTHER || session->state ||
+          session->in2out.fib_index || session->out2in.fib_index)
+        return VNET_API_ERROR_UNIMPLEMENTED;
+    }
+
+  /* Flush traffic from the old incarnation before discarding its retries. */
+  nat_ha_flush (0);
+  if (td->state_sync_buffer)
+    return VNET_API_ERROR_UNSPECIFIED;
+  vec_foreach (entry, td->resend_queue)
+    vec_free (entry->data);
+  vec_reset_length (td->resend_queue);
+  ha->tx_epoch = ha->next_tx_epoch;
+  ha->rx_epoch = 0;
+  ha->rx_ready = 0;
+  ha->sequence_number = 0;
+  ha->tx_failed = 0;
+  ha->resync_ack_missed = 0;
+  ha->resync_ack_count = 0;
+  ha->in_resync = 1;
+  ha->event_callback = event_callback;
+  ha->client_index = client_index;
+  ha->pid = pid;
+
+  pool_foreach (session, nm->per_thread_data[0].sessions)
+    {
+      f64 age = now - session->last_heard;
+      if (age >= nat_session_get_timeout (&nm->timeouts, session->nat_proto,
+                                         session->state))
+        continue;
+      nat_ha_event_t event = {
+        .event_type = NAT_HA_SNAPSHOT_ADD,
+        .protocol = session->nat_proto,
+        .flags = clib_host_to_net_u16 (session->flags),
+        .in_addr = session->in2out.addr.as_u32,
+        .out_addr = session->out2in.addr.as_u32,
+        .in_port = session->in2out.port,
+        .out_port = session->out2in.port,
+        .eh_addr = session->ext_host_addr.as_u32,
+        .eh_port = session->ext_host_port,
+        .ehn_addr = session->ext_host_nat_addr.as_u32,
+        .ehn_port = session->ext_host_nat_port,
+        .total_pkts = clib_host_to_net_u32 ((u32) (clib_max (0., age) * 1000.)),
+      };
+      nat_ha_event_add (&event, 0, 0, 1);
+      if (ha->tx_failed)
+        break;
+    }
+
+  nat_ha_event_t end = { .event_type = NAT_HA_SNAPSHOT_END };
+  nat_ha_event_add (&end, 0, 0, 1);
+  nat_ha_flush (1);
+  nat_ha_resync_fin ();
+  return ha->tx_failed ? VNET_API_ERROR_UNSPECIFIED : 0;
 }
+
+static clib_error_t *
+nat_ha_stream_command (vlib_main_t *vm, unformat_input_t *input,
+                       vlib_cli_command_t *command)
+{
+  nat44_ei_main_t *nm = &nat44_ei_main;
+  nat_ha_main_t *ha = &nat_ha_main;
+  ip4_address_t peer;
+  u32 epoch, port;
+
+  if (unformat (input, "expect %U:%u generation %u", unformat_ip4_address,
+                &peer, &port, &epoch))
+    {
+      if (!nat_ha_single_fib (nm) || !ha->src_port || ha->dst_port ||
+          !epoch || !port || port > 65535 || ha->rx_epoch ||
+          pool_elts (nm->per_thread_data[0].sessions))
+        return clib_error_return (0, "expect requires an empty, fresh standby with a listener");
+      ha->rx_epoch = epoch;
+      ha->rx_peer = peer;
+      ha->rx_peer_port = port;
+      return 0;
+    }
+  if (unformat (input, "seed generation %u", &epoch))
+    {
+      ha->next_tx_epoch = epoch;
+      int rv = nat_ha_resync (0, 0, 0);
+      if (rv)
+        return clib_error_return (0, "resync refused: %d", rv);
+      return 0;
+    }
+  if (unformat (input, "status"))
+    {
+      f64 age = ha->rx_last_apply ? vlib_time_now (vm) - ha->rx_last_apply : -1;
+      vlib_cli_output (vm,
+        "tx_generation %u tx_failed %u tx_in_sync %u tx_pending %u tx_missed %u "
+        "rx_generation %u rx_ready %u rx_failed %u rx_next %u rx_age %.3f",
+        ha->tx_epoch, ha->tx_failed, ha->in_resync,
+        (u32) vec_len (ha->per_thread_data[0].resend_queue), ha->resync_ack_missed,
+        ha->rx_epoch, ha->rx_ready, ha->rx_failed, ha->rx_next, age);
+      return 0;
+    }
+  return clib_error_return (0, "expected expect, seed or status");
+}
+
+VLIB_CLI_COMMAND (nat_ha_stream_cli, static) = {
+  .path = "nat44 ei ha stream",
+  .short_help = "nat44 ei ha stream <status | seed generation N | expect IP:PORT generation N>",
+  .function = nat_ha_stream_command,
+};
 
 VLIB_REGISTER_NODE (nat_ha_handoff_node) = {
   .function = nat_ha_handoff_node_fn,
